@@ -544,6 +544,22 @@ func TestPrepareQueuedBatchTransaction_Coverage(t *testing.T) {
 	})
 }
 
+func expectCoalescedReplay(ds *mocks.MockDataSource, txn *model.Transaction, deliveries int) *model.Transaction {
+	original := txn.Clone()
+	original.TransactionID = txn.ParentTransaction
+	original.Reference = "accepted"
+	original.PreciseAmount = big.NewInt(100)
+	txn.Reference = original.Reference + "_q"
+	txn.PreciseAmount = big.NewInt(100)
+	prior := txn.Clone()
+	prior.TransactionID = "landed"
+	prior.Status = StatusApplied
+	ds.On("GetTransactionByRef", mock.Anything, txn.Reference).Return(*prior, nil).Times(deliveries)
+	ds.On("GetTransaction", mock.Anything, prior.TransactionID).Return(prior, nil).Times(deliveries)
+	ds.On("GetTransaction", mock.Anything, original.TransactionID).Return(original, nil).Times(deliveries)
+	return prior
+}
+
 func TestTryRecordQueuedTransactionBatch_GateBehavior(t *testing.T) {
 	config.MockConfig(&config.Configuration{Queue: config.QueueConfig{NumberOfQueues: 1}})
 
@@ -607,6 +623,7 @@ func TestTryRecordQueuedTransactionBatch_GateBehavior(t *testing.T) {
 		ds := &mocks.MockDataSource{}
 		txn := eligibleQueuedTxn()
 		ds.On("QueuedTransactionHasChild", mock.Anything, txn.ParentTransaction).Return(true, nil).Twice()
+		prior := expectCoalescedReplay(ds, txn, 2)
 
 		// No redis is configured, so reaching the balance lock or the single-transaction
 		// path would panic; returning handled proves neither is attempted.
@@ -620,8 +637,9 @@ func TestTryRecordQueuedTransactionBatch_GateBehavior(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, handled, "an applied leader's task is done and must be acknowledged")
 
-		_, err = l.ProcessQueuedTransaction(context.Background(), txn, false)
-		require.NoError(t, err, "the worker path must acknowledge the task without falling back")
+		outcome, err := l.ProcessQueuedTransaction(context.Background(), txn, false)
+		require.NoError(t, err)
+		require.Equal(t, prior.TransactionID, outcome.TransactionID, "the worker path must acknowledge the task without falling back")
 
 		ds.AssertExpectations(t)
 		ds.AssertNotCalled(t, "GetQueuedTransactionsForCoalescing",
@@ -642,6 +660,7 @@ func TestTryRecordQueuedTransactionBatch_GateBehavior(t *testing.T) {
 		// Not applied when the task starts, applied by another batch once the lock is held.
 		ds.On("QueuedTransactionHasChild", mock.Anything, txn.ParentTransaction).Return(false, nil).Once()
 		ds.On("QueuedTransactionHasChild", mock.Anything, txn.ParentTransaction).Return(true, nil).Once()
+		expectCoalescedReplay(ds, txn, 1)
 		ds.On("GetQueuedTransactionsForCoalescing", mock.Anything, txn.Source, txn.Destination,
 			txn.Currency, txn.ParentTransaction, mock.Anything, 9).
 			Return([]*model.Transaction{sibling}, nil).Once()

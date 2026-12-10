@@ -31,6 +31,21 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+// queuedExecutionRowsSQL identifies terminal executions of the queued row
+// aliased as t. Parent links alone can also group independent transactions.
+const queuedExecutionRowsSQL = `FROM blnk.transactions child
+	WHERE child.parent_transaction = t.transaction_id
+	  AND child.status IN ('APPLIED', 'INFLIGHT', 'VOID', 'REJECTED')
+	  AND child.source = t.source AND child.destination = t.destination
+	  AND child.currency = t.currency AND child.precision = t.precision
+	  AND child.precise_amount = t.precise_amount
+	  AND (child.reference = t.reference || '_q' OR
+	       (child.status = 'REJECTED' AND child.reference LIKE 'queued\_rejection\_%' ESCAPE '\'))`
+
+const queuedExecutionExistsSQL = `EXISTS (
+	SELECT 1 ` + queuedExecutionRowsSQL + `
+)`
+
 // QueuedTransactionHasChild reports whether a transaction has already been created with the
 // given queued transaction as its parent, using the same rule the sibling queries use to skip
 // queued transactions whose work is already done.
@@ -41,8 +56,8 @@ func (d Datasource) QueuedTransactionHasChild(ctx context.Context, transactionID
 	var exists bool
 	err := d.Conn.QueryRowContext(ctx, `
 		SELECT EXISTS (
-		    SELECT 1 FROM blnk.transactions child
-		    WHERE child.parent_transaction = $1
+			SELECT 1 FROM blnk.transactions t
+			WHERE t.transaction_id = $1 AND `+queuedExecutionExistsSQL+`
 		)
 	`, transactionID).Scan(&exists)
 	if err != nil {
@@ -66,10 +81,7 @@ func (d Datasource) GetQueuedTransactionsForCoalescing(ctx context.Context, sour
 		  AND t.currency = $3
 		  AND t.transaction_id <> $4
 		  AND t.created_at >= $5
-		  AND NOT EXISTS (
-		      SELECT 1 FROM blnk.transactions child
-		      WHERE child.parent_transaction = t.transaction_id
-		  )
+		  AND NOT `+queuedExecutionExistsSQL+`
 		ORDER BY t.created_at ASC
 		LIMIT $6
 	`, source, destination, currency, excludeTransactionID, createdAtOrAfter.UTC(), limit)
@@ -104,10 +116,7 @@ func (d Datasource) GetQueuedTransactionsForSourceCoalescing(ctx context.Context
 		  AND t.currency = $2
 		  AND t.transaction_id <> $3
 		  AND t.created_at >= $4
-		  AND NOT EXISTS (
-		      SELECT 1 FROM blnk.transactions child
-		      WHERE child.parent_transaction = t.transaction_id
-		  )
+		  AND NOT `+queuedExecutionExistsSQL+`
 		ORDER BY t.created_at ASC
 		LIMIT $5
 	`, source, currency, excludeTransactionID, createdAtOrAfter.UTC(), limit)
@@ -142,10 +151,7 @@ func (d Datasource) GetQueuedTransactionsForDestinationCoalescing(ctx context.Co
 		  AND t.currency = $2
 		  AND t.transaction_id <> $3
 		  AND t.created_at >= $4
-		  AND NOT EXISTS (
-		      SELECT 1 FROM blnk.transactions child
-		      WHERE child.parent_transaction = t.transaction_id
-		  )
+		  AND NOT `+queuedExecutionExistsSQL+`
 		ORDER BY t.created_at ASC
 		LIMIT $5
 	`, destination, currency, excludeTransactionID, createdAtOrAfter.UTC(), limit)
@@ -223,10 +229,7 @@ func (d Datasource) CountQueuedTransactionsForPairLane(ctx context.Context, sour
 		  AND t.destination = $2
 		  AND t.currency = $3
 		  AND COALESCE(t.meta_data->>'queue_lane', 'normal') = $4
-		  AND NOT EXISTS (
-		      SELECT 1 FROM blnk.transactions child
-		      WHERE child.parent_transaction = t.transaction_id
-		  )
+		  AND NOT `+queuedExecutionExistsSQL+`
 	`, source, destination, currency, lane).Scan(&count)
 	if err != nil {
 		span.RecordError(err)

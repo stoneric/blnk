@@ -504,18 +504,7 @@ func TestGetInflightTransactionsByParentID_Success(t *testing.T) {
 			FROM blnk.transactions t
 			WHERE (t.transaction_id = $1 OR t.parent_transaction = $1 OR t.meta_data->>'QUEUED_PARENT_TRANSACTION' = $1)
 			AND t.status = 'QUEUED' AND t.meta_data->>'inflight' = 'true'
-			-- Don't include transactions that have been rejected (check by reference with _q suffix)
-			AND NOT EXISTS (
-				SELECT 1 
-				FROM blnk.transactions rejected
-				WHERE rejected.reference = t.reference || '_q' AND rejected.status = 'REJECTED'
-			)
-			-- Also don't include if there are child transactions with INFLIGHT status
-			AND NOT EXISTS (
-				SELECT 1 
-				FROM blnk.transactions child
-				WHERE child.parent_transaction = t.transaction_id AND child.status = 'INFLIGHT'
-			)
+			AND NOT ` + queuedExecutionExistsSQL + `
 		),
 		all_inflight_transactions AS (
 			SELECT * FROM inflight_transactions
@@ -578,18 +567,7 @@ func TestGetInflightTransactionsByParentID_NoRows(t *testing.T) {
 			FROM blnk.transactions t
 			WHERE (t.transaction_id = $1 OR t.parent_transaction = $1 OR t.meta_data->>'QUEUED_PARENT_TRANSACTION' = $1)
 			AND t.status = 'QUEUED' AND t.meta_data->>'inflight' = 'true'
-			-- Don't include transactions that have been rejected (check by reference with _q suffix)
-			AND NOT EXISTS (
-				SELECT 1 
-				FROM blnk.transactions rejected
-				WHERE rejected.reference = t.reference || '_q' AND rejected.status = 'REJECTED'
-			)
-			-- Also don't include if there are child transactions with INFLIGHT status
-			AND NOT EXISTS (
-				SELECT 1 
-				FROM blnk.transactions child
-				WHERE child.parent_transaction = t.transaction_id AND child.status = 'INFLIGHT'
-			)
+			AND NOT ` + queuedExecutionExistsSQL + `
 		),
 		all_inflight_transactions AS (
 			SELECT * FROM inflight_transactions
@@ -647,18 +625,7 @@ func TestGetInflightTransactionsByParentID_Error(t *testing.T) {
 			FROM blnk.transactions t
 			WHERE (t.transaction_id = $1 OR t.parent_transaction = $1 OR t.meta_data->>'QUEUED_PARENT_TRANSACTION' = $1)
 			AND t.status = 'QUEUED' AND t.meta_data->>'inflight' = 'true'
-			-- Don't include transactions that have been rejected (check by reference with _q suffix)
-			AND NOT EXISTS (
-				SELECT 1 
-				FROM blnk.transactions rejected
-				WHERE rejected.reference = t.reference || '_q' AND rejected.status = 'REJECTED'
-			)
-			-- Also don't include if there are child transactions with INFLIGHT status
-			AND NOT EXISTS (
-				SELECT 1 
-				FROM blnk.transactions child
-				WHERE child.parent_transaction = t.transaction_id AND child.status = 'INFLIGHT'
-			)
+			AND NOT ` + queuedExecutionExistsSQL + `
 		),
 		all_inflight_transactions AS (
 			SELECT * FROM inflight_transactions
@@ -2699,7 +2666,7 @@ func TestQueuedTransactionHasChild(t *testing.T) {
 			defer func() { _ = db.Close() }()
 
 			ds := Datasource{Conn: db}
-			mock.ExpectQuery(regexp.QuoteMeta("WHERE child.parent_transaction = $1")).
+			mock.ExpectQuery(regexp.QuoteMeta("WHERE t.transaction_id = $1 AND EXISTS")).
 				WithArgs("txn_queued").
 				WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(exists))
 
@@ -2717,7 +2684,7 @@ func TestQueuedTransactionHasChild_QueryError(t *testing.T) {
 	defer func() { _ = db.Close() }()
 
 	ds := Datasource{Conn: db}
-	mock.ExpectQuery(regexp.QuoteMeta("WHERE child.parent_transaction = $1")).
+	mock.ExpectQuery(regexp.QuoteMeta("WHERE t.transaction_id = $1 AND EXISTS")).
 		WithArgs("txn_queued").
 		WillReturnError(errors.New("connection reset"))
 
